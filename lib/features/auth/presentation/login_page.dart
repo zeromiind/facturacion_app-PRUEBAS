@@ -192,22 +192,31 @@ class _LoginPageState extends State<LoginPage> {
                                   validator: _required,
                                 ),
                                 const SizedBox(height: 24),
-                                FilledButton.icon(
-                                  onPressed: _isLoading ? null : _submit,
-                                  icon: _isLoading
-                                      ? const SizedBox(
-                                          width: 18,
-                                          height: 18,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                            color: Colors.white,
-                                          ),
-                                        )
-                                      : const Icon(Icons.login_rounded),
-                                  label: Text(
-                                    _isLoading
-                                        ? 'Ingresando...'
-                                        : 'Iniciar sesión',
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    minWidth: 220,
+                                  ),
+                                  child: FilledButton.icon(
+                                    style: FilledButton.styleFrom(
+                                      minimumSize: const Size.fromHeight(48),
+                                    ),
+                                    onPressed: _isLoading ? null : _submit,
+                                    icon: _isLoading
+                                        ? const SizedBox(
+                                            width: 18,
+                                            height: 18,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              color: Colors.white,
+                                            ),
+                                          )
+                                        : const Icon(Icons.login_rounded),
+                                    label: Text(
+                                      _isLoading
+                                          ? 'Ingresando...'
+                                          : 'Iniciar sesión',
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
                                   ),
                                 ),
                               ],
