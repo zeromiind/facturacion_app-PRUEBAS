@@ -24,6 +24,7 @@ class RestaurantCashPage extends StatefulWidget {
     required this.appContext,
     required this.onUnauthorized,
     this.refreshNotifier,
+    this.onOrderChanged,
     this.showAppBar = true,
     super.key,
   });
@@ -32,6 +33,7 @@ class RestaurantCashPage extends StatefulWidget {
   final AppContext appContext;
   final VoidCallback onUnauthorized;
   final ValueListenable<int>? refreshNotifier;
+  final VoidCallback? onOrderChanged;
   final bool showAppBar;
 
   @override
@@ -40,11 +42,18 @@ class RestaurantCashPage extends StatefulWidget {
 
 class _RestaurantCashPageState extends State<RestaurantCashPage>
     with SingleTickerProviderStateMixin {
-  late final TabController _tabs = TabController(length: 2, vsync: this);
+  late final TabController _tabs = TabController(length: 3, vsync: this);
   Map<String, dynamic>? _session;
   List<Map<String, dynamic>> _movements = const [];
   List<Map<String, dynamic>> _paymentMethodTotals = const [];
   List<Map<String, dynamic>> _history = const [];
+  List<Map<String, dynamic>> _pendingOrders = const [];
+  bool _loadingPendingOrders = false;
+  String? _pendingOrdersError;
+  int _pendingOrdersRequestId = 0;
+  int? _checkoutOrderId;
+  String _checkoutDocumentKind = 'SALES_ORDER';
+  int? _checkoutPaymentMethodId;
   Map<String, dynamic>? _closedSummary;
   bool _loading = true;
   bool _busy = false;
@@ -60,9 +69,12 @@ class _RestaurantCashPageState extends State<RestaurantCashPage>
   @override
   void initState() {
     super.initState();
+    final methods = widget.appContext.paymentMethods;
+    if (methods.isNotEmpty) _checkoutPaymentMethodId = methods.first.id;
     widget.refreshNotifier?.addListener(_handleExternalRefresh);
     _tabs.addListener(() {
       if (_tabs.index == 1) _loadHistory();
+      if (_tabs.index == 2) _loadPendingOrders();
     });
     _loadCurrent();
   }
@@ -86,11 +98,17 @@ class _RestaurantCashPageState extends State<RestaurantCashPage>
   }
 
   void _handleExternalRefresh() {
-    if (_tabs.index == 0) {
-      _loadCurrent();
-    } else {
-      _loadHistory();
+    switch (_tabs.index) {
+      case 0:
+        _loadCurrent();
+      case 1:
+        _loadHistory();
+      case 2:
+        _loadPendingOrders();
     }
+    // Always refresh pending orders: a new order may have been sent to kitchen
+    // while the cashier is on another tab.
+    _loadPendingOrders();
   }
 
   List<Map<String, dynamic>> _asRows(Object? value) => value is List
@@ -217,8 +235,7 @@ class _RestaurantCashPageState extends State<RestaurantCashPage>
       if (session is! Map) {
         if (mounted) {
           setState(
-            () => _error =
-                'El servidor encontró una sesión abierta, pero no se pudo cargar su detalle.',
+            () => _error = 'El servidor encontró una sesión abierta, pero no se pudo cargar su detalle.',
           );
         }
         return;
@@ -594,9 +611,8 @@ class _RestaurantCashPageState extends State<RestaurantCashPage>
                     Text(label, style: Theme.of(context).textTheme.bodySmall),
                     Text(
                       _money(value),
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
+                      style: Theme.of(context).textTheme.titleMedium
+                          ?.copyWith(fontWeight: FontWeight.w700),
                     ),
                   ],
                 ),
@@ -936,6 +952,251 @@ class _RestaurantCashPageState extends State<RestaurantCashPage>
     );
   }
 
+  Future<void> _loadPendingOrders() async {
+    final branchId = widget.appContext.branchId;
+    if (branchId == null) {
+      setState(() {
+        _pendingOrders = const [];
+        _pendingOrdersError = 'Selecciona una sucursal para ver los pedidos.';
+        _loadingPendingOrders = false;
+      });
+      return;
+    }
+
+    final requestId = ++_pendingOrdersRequestId;
+    setState(() {
+      _loadingPendingOrders = true;
+      _pendingOrdersError = null;
+    });
+    try {
+      // NOTE: the backend `status` query param filters the *kitchen* status
+      // (metadata.restaurant_order_status), whose initial value is PENDING —
+      // never DRAFT. Do not send it here; filter by document status instead.
+      final response = await widget.api.get('/api/restaurant/orders', {
+        'branch_id': '$branchId',
+        'per_page': '50',
+        'include_items': '1',
+        'include_meta': '1',
+      });
+      if (!mounted || requestId != _pendingOrdersRequestId) return;
+      final closed = {'ISSUED', 'VOID', 'CANCELED', 'CANCELLED'};
+      setState(() {
+        _pendingOrders = _asRows(response['data']).where((row) {
+          final status = (row['status'] ?? '').toString().toUpperCase();
+          return !closed.contains(status);
+        }).toList();
+        _loadingPendingOrders = false;
+      });
+    } on ApiException catch (error) {
+      if (!mounted || requestId != _pendingOrdersRequestId) return;
+      setState(() {
+        _pendingOrdersError = error.message;
+        _loadingPendingOrders = false;
+      });
+      if (error.isUnauthorized) widget.onUnauthorized();
+    }
+  }
+
+  Future<void> _checkoutOrder(
+    Map<String, dynamic> order, {
+    required String documentKind,
+    required int paymentMethodId,
+  }) async {
+    final id = toIntOrNull(order['id']);
+    if (id == null || _checkoutOrderId != null) return;
+    final registerId = _registerId;
+    if (registerId == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Selecciona una caja abierta para cobrar el pedido.'),
+          ),
+        );
+      }
+      return;
+    }
+
+    setState(() => _checkoutOrderId = id);
+    try {
+      await widget.api.post('/api/restaurant/orders/$id/checkout', {
+        'target_document_kind': documentKind,
+        'cash_register_id': registerId,
+        'payment_method_id': paymentMethodId,
+      });
+      final label =
+          '${order['series'] ?? ''}-${order['number'] ?? ''}';
+      await Future.wait([_loadPendingOrders(), _loadCurrent()]);
+      // Notify the orders (quick sale) view so it drops the paid order
+      // without requiring a manual page reload.
+      widget.onOrderChanged?.call();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Pago cerrado para $label.')),
+        );
+      }
+    } on ApiException catch (error) {
+      if (error.isUnauthorized) {
+        widget.onUnauthorized();
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(error.message)),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _checkoutOrderId = null);
+    }
+  }
+
+  Future<void> _showCheckoutDialog(Map<String, dynamic> order) async {
+    final kinds = <String>['SALES_ORDER', 'RECEIPT', 'INVOICE'];
+    String selectedKind = _checkoutDocumentKind;
+    int? selectedMethod = _checkoutPaymentMethodId;
+    final methods = widget.appContext.paymentMethods;
+    if (selectedMethod == null && methods.isNotEmpty) {
+      selectedMethod = methods.first.id;
+    }
+    final label = '${order['series'] ?? ''}-${order['number'] ?? ''}';
+    final total = _money(order['total']);
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Cobrar pedido $label'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text('Total a cobrar: $total'),
+              const SizedBox(height: 16),
+              DropdownButtonFormField<String>(
+                initialValue: selectedKind,
+                decoration: const InputDecoration(
+                  labelText: 'Tipo de comprobante',
+                  border: OutlineInputBorder(),
+                ),
+                items: [
+                  for (final kind in kinds)
+                    DropdownMenuItem(value: kind, child: Text(kind)),
+                ],
+                onChanged: (value) {
+                  if (value != null) selectedKind = value;
+                },
+              ),
+              const SizedBox(height: 12),
+              if (methods.isNotEmpty)
+                DropdownButtonFormField<int>(
+                  initialValue: selectedMethod,
+                  decoration: const InputDecoration(
+                    labelText: 'Medio de pago',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: [
+                    for (final method in methods)
+                      DropdownMenuItem(
+                        value: method.id,
+                        child: Text(method.name),
+                      ),
+                  ],
+                  onChanged: (value) => selectedMethod = value,
+                )
+              else
+                const Text('No hay medios de pago configurados.'),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Cobrar'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || selectedMethod == null || !mounted) return;
+    _checkoutDocumentKind = selectedKind;
+    _checkoutPaymentMethodId = selectedMethod;
+    await _checkoutOrder(
+      order,
+      documentKind: selectedKind,
+      paymentMethodId: selectedMethod!,
+    );
+  }
+
+  Widget _buildPendingOrdersTab() {
+    final orders = _pendingOrders;
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.all(16),
+      children: [
+        if (_loadingPendingOrders) const LinearProgressIndicator(),
+        if (_pendingOrdersError != null)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(_pendingOrdersError!),
+                  const SizedBox(height: 8),
+                  FilledButton(
+                    onPressed: _loadPendingOrders,
+                    child: const Text('Reintentar'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (!_loadingPendingOrders &&
+            _pendingOrdersError == null &&
+            orders.isEmpty)
+          const Card(
+            child: Padding(
+              padding: EdgeInsets.all(24),
+              child: Center(
+                child: Text('No hay pedidos pendientes de cobrar.'),
+              ),
+            ),
+          ),
+        if (orders.isNotEmpty) ...[
+          const Padding(
+            padding: EdgeInsets.only(bottom: 8),
+            child: Text(
+              'Pedidos por cobrar',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+            ),
+          ),
+          for (final order in orders)
+            Card(
+              margin: const EdgeInsets.only(bottom: 8),
+              child: ListTile(
+                title: Text(
+                  '${order['series'] ?? ''}-${order['number'] ?? ''}',
+                ),
+                subtitle: Text(
+                  'Mesa: ${order['table_label'] ?? ''} · Total: ${_money(order['total'])}',
+                ),
+                trailing: _checkoutOrderId == toIntOrNull(order['id'])
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.point_of_sale_outlined),
+                onTap: _checkoutOrderId != null
+                    ? null
+                    : () => _showCheckoutDialog(order),
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+
   Widget _buildClosedSummary() {
     final summary = _closedSummary;
     if (summary == null) return const SizedBox.shrink();
@@ -988,9 +1249,10 @@ class _RestaurantCashPageState extends State<RestaurantCashPage>
             ],
             bottom: TabBar(
               controller: _tabs,
-              tabs: const [
+              tabs: [
                 Tab(text: 'Sesión', icon: Icon(Icons.point_of_sale)),
                 Tab(text: 'Historial', icon: Icon(Icons.history)),
+                Tab(text: 'Pedidos', icon: Icon(Icons.receipt_long_outlined)),
               ],
             ),
           )
@@ -998,9 +1260,10 @@ class _RestaurantCashPageState extends State<RestaurantCashPage>
             toolbarHeight: 0,
             bottom: TabBar(
               controller: _tabs,
-              tabs: const [
+              tabs: [
                 Tab(text: 'Sesión', icon: Icon(Icons.point_of_sale)),
                 Tab(text: 'Historial', icon: Icon(Icons.history)),
+                Tab(text: 'Pedidos', icon: Icon(Icons.receipt_long_outlined)),
               ],
             ),
           ),
@@ -1040,6 +1303,10 @@ class _RestaurantCashPageState extends State<RestaurantCashPage>
                         padding: const EdgeInsets.all(16),
                         children: [_buildHistory()],
                       ),
+                    ),
+                    RefreshIndicator(
+                      onRefresh: _loadPendingOrders,
+                      child: _buildPendingOrdersTab(),
                     ),
                   ],
                 ),

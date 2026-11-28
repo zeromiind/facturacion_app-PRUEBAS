@@ -5,10 +5,19 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import '../../../core/config/app_config.dart';
 import '../domain/auth_session.dart';
 
 class AuthRepository {
+  static String _apiPath(String path) {
+    // On web, use relative paths so the dev proxy can forward them
+    // On mobile/desktop, use the full base URL
+    if (kIsWeb) {
+      return '/api$path';
+    }
+    return '${AppConfig.apiBaseUrl}/$path';
+  }
   AuthRepository({
     http.Client? client,
     FlutterSecureStorage? secureStorage,
@@ -37,7 +46,7 @@ class AuthRepository {
     try {
       response = await _client
           .post(
-            Uri.parse('${AppConfig.apiBaseUrl}/api/auth/login'),
+            Uri.parse(_apiPath('/auth/login')),
             headers: const {'Content-Type': 'application/json'},
             body: jsonEncode({
               'username': username.trim(),

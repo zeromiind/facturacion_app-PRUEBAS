@@ -1,14 +1,49 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../../core/api/api_client.dart';
+import '../../../core/config/app_config.dart';
 import '../../../core/session/app_context.dart';
 import '../../../core/time/lima_time.dart';
 import '../../customers/data/customers_repository.dart';
 import '../../customers/domain/customer.dart';
+import 'kitchen_ticket_pdf.dart';
+
+/// Normalizes a product image URL so it loads on every platform.
+///
+/// Backend image URLs look like `<APP_URL>/storage/products/...` — APP_URL may
+/// be a Railway URL, a local URL, or the URL may already be relative. We detect
+/// the `/storage/` segment regardless of host and route it through the web dev
+/// proxy; on mobile/desktop we prepend the configured API base URL.
+///
+/// Images hosted elsewhere (no `/storage/` segment) are left untouched so
+/// previously working URLs keep working.
+String productImageUrl(String value) {
+  if (value.trim().isEmpty) return '';
+  final url = value.trim();
+
+  final storageIndex = url.indexOf('/storage/');
+  if (storageIndex >= 0) {
+    final path = url.substring(storageIndex);
+    if (kIsWeb) return path;
+    return '${AppConfig.apiBaseUrl}$path';
+  }
+
+  final uri = Uri.tryParse(url);
+  if (uri != null && uri.hasScheme && uri.host.isNotEmpty) {
+    // External image host: leave it exactly as stored.
+    return url;
+  }
+
+  var path = url;
+  if (!path.startsWith('/')) path = '/$path';
+  if (kIsWeb) return path;
+  return '${AppConfig.apiBaseUrl}$path';
+}
 
 class RestaurantOrdersPage extends StatefulWidget {
   const RestaurantOrdersPage({
@@ -16,7 +51,10 @@ class RestaurantOrdersPage extends StatefulWidget {
     required this.appContext,
     required this.customers,
     required this.onUnauthorized,
-    this.onPaymentClosed,
+    this.onOrderChanged,
+    this.refreshNotifier,
+    this.waiterName = '',
+    this.printer,
     this.showAppBar = true,
     super.key,
   });
@@ -25,7 +63,10 @@ class RestaurantOrdersPage extends StatefulWidget {
   final AppContext appContext;
   final CustomersRepository customers;
   final VoidCallback onUnauthorized;
-  final VoidCallback? onPaymentClosed;
+  final VoidCallback? onOrderChanged;
+  final ValueListenable<int>? refreshNotifier;
+  final String waiterName;
+  final Future<void> Function(KitchenTicketData ticket)? printer;
   final bool showAppBar;
 
   @override
@@ -39,7 +80,6 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
   final _menuSearch = TextEditingController();
   final _notes = TextEditingController();
   final _cart = <int, _MenuItem>{};
-  final _quickSaleKinds = <int, String>{};
   final _quickSaleGuestCounts = <int, int>{};
   Timer? _menuSearchTimer;
 
@@ -49,7 +89,6 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
   List<Map<String, dynamic>> _menuSearchResults = const [];
   String? _selectedMenuCategory;
   List<Map<String, dynamic>> _series = const [];
-  List<Map<String, dynamic>> _paymentMethods = const [];
   List<Customer> _customerSuggestions = const [];
   Map<String, dynamic>? _selectedTable;
   Customer? _customer;
@@ -59,7 +98,6 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
   int _guestCount = 1;
   int? _currencyId;
   int? _defaultCashPaymentMethodId;
-  int? _paymentMethodId;
   double _taxRate = 0;
   bool _pricesIncludeTax = false;
   bool _loading = true;
@@ -71,7 +109,7 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
   String? _error;
   String? _menuSearchError;
   String? _guestCustomerError;
-  int _checkoutOrderId = 0;
+  int? _printingOrderId;
   int? _editingOrderId;
   int? _loadingOrderId;
   int _menuSearchSequence = 0;
@@ -84,16 +122,23 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
   @override
   void initState() {
     super.initState();
+    widget.refreshNotifier?.addListener(_handleExternalRefresh);
     _load();
   }
 
   @override
   void dispose() {
+    widget.refreshNotifier?.removeListener(_handleExternalRefresh);
     _menuSearchTimer?.cancel();
     _customerSearch.dispose();
     _menuSearch.dispose();
     _notes.dispose();
     super.dispose();
+  }
+
+  void _handleExternalRefresh() {
+    if (_submitting || _editingOrderId != null || _cart.isNotEmpty) return;
+    _load();
   }
 
   List<Map<String, dynamic>> _rows(Object? value) => value is List
@@ -164,13 +209,9 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
       if (!mounted) return;
       setState(() {
         _series = series;
-        _paymentMethods = methods;
         _defaultCashPaymentMethodId = toIntOrNull(
           cashMethod.firstOrNull?['id'],
         );
-        _paymentMethodId =
-            _defaultCashPaymentMethodId ??
-            toIntOrNull(methods.firstOrNull?['id']);
         _currencyId = toIntOrNull(
           defaultCurrency.firstOrNull?['id'] ?? currencies.firstOrNull?['id'],
         );
@@ -580,7 +621,9 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
                   final product = products[index];
                   final id = toIntOrNull(product['id']);
                   final inCart = id == null ? null : _cart[id];
-                  final imageUrl = (product['image_url'] ?? '').toString();
+                  final imageUrl = productImageUrl(
+                    (product['image_url'] ?? '').toString(),
+                  );
                   final colors = [
                     Theme.of(context).colorScheme.primaryContainer,
                     Theme.of(context).colorScheme.secondaryContainer,
@@ -601,7 +644,7 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
                               children: [
                                 Expanded(
                                   child: Center(
-                                    child: imageUrl.startsWith('http')
+                                    child: imageUrl.isNotEmpty
                                         ? Image.network(
                                             imageUrl,
                                             width: double.infinity,
@@ -801,6 +844,7 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
       _submitting = true;
       _error = null;
     });
+    KitchenTicketData? ticketToPrint;
     try {
       final items = _cart.values.map((item) {
         final gross = _lineTotal(item);
@@ -859,11 +903,29 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
           'items': items,
         });
         if (!mounted) return;
-        final orderId = toIntOrNull(result['id']);
+        final data = result['data'];
+        final orderId =
+            toIntOrNull(result['id']) ??
+            (data is Map ? toIntOrNull(data['id']) : null);
         if (orderId != null && _quickSale) {
-          _quickSaleKinds[orderId] = _selectedNewOrderKind;
           _quickSaleGuestCounts[orderId] = _guestCount;
         }
+        ticketToPrint = KitchenTicketData(
+          orderLabel: _orderLabel(result, orderId),
+          tableLabel: '${table?['code'] ?? ''} ${table?['name'] ?? ''}'.trim(),
+          waiterName: widget.waiterName,
+          issuedAt: limaNow(),
+          guestCount: _quickSale ? _guestCount : null,
+          notes: _notes.text.trim().isEmpty ? null : _notes.text.trim(),
+          companyName: _ctx.companyName,
+          items: [
+            for (final item in _cart.values)
+              KitchenTicketItem(
+                quantity: item.quantity.toDouble(),
+                description: item.name,
+              ),
+          ],
+        );
       }
       if (!mounted) return;
       if (_quickSaleCartSheetOpen) {
@@ -883,14 +945,16 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
         _editingOrderId = null;
       });
       await _load();
+      widget.onOrderChanged?.call();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              wasEditing ? 'Pedido actualizado.' : 'Pedido registrado.',
+              wasEditing ? 'Pedido actualizado.' : 'Pedido enviado a cocina.',
             ),
           ),
         );
+        if (ticketToPrint != null) unawaited(_runPrint(ticketToPrint));
       }
     } on ApiException catch (error) {
       if (error.isUnauthorized) {
@@ -908,8 +972,7 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
     if (!_quickSale ||
         id == null ||
         (order['status'] ?? '').toString().toUpperCase() != 'DRAFT' ||
-        _loadingOrderId != null ||
-        _checkoutOrderId != 0) {
+        _loadingOrderId != null) {
       return;
     }
 
@@ -1015,46 +1078,79 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
     });
   }
 
-  Future<void> _checkout(Map<String, dynamic> order) async {
-    final id = toIntOrNull(order['id']);
-    if (id == null || _checkoutOrderId != 0) return;
-    if (_quickSale && _ctx.cashRegisterId == null) {
-      setState(() => _error = 'Selecciona una caja para registrar el cobro.');
-      return;
-    }
-    if (_quickSale && _paymentMethodId == null) {
-      setState(() => _error = 'Selecciona un medio de pago para continuar.');
-      return;
-    }
-    final kind = _quickSaleKinds[id] ?? 'SALES_ORDER';
-    setState(() {
-      _checkoutOrderId = id;
-      _error = null;
-    });
+  String _orderLabel(Map<String, dynamic> result, int? orderId) {
+    final data = result['data'];
+    final nested = data is Map ? data.cast<String, dynamic>() : const {};
+    final series = (result['series'] ?? nested['series'] ?? '').toString();
+    final number = (result['number'] ?? nested['number'] ?? '').toString();
+    final label = [series, number].where((value) => value.isNotEmpty).join('-');
+    if (label.isNotEmpty) return label;
+    return orderId == null ? 'Pedido' : 'Pedido #$orderId';
+  }
+
+  String _orderLabelFromRow(Map<String, dynamic> order) {
+    final series = (order['series'] ?? '').toString();
+    final number = (order['number'] ?? '').toString();
+    final label = [series, number].where((value) => value.isNotEmpty).join('-');
+    return label.isEmpty ? 'Pedido #${order['id'] ?? ''}' : label;
+  }
+
+  Future<void> _runPrint(KitchenTicketData ticket) async {
     try {
-      await widget.api.post('/api/restaurant/orders/$id/checkout', {
-        'target_document_kind': kind,
-        'cash_register_id': _ctx.cashRegisterId,
-        'payment_method_id': _paymentMethodId,
-      });
-      if (_quickSale && mounted) {
-        setState(() {
-          _selectedTable = null;
-          _viewingTableOrders = false;
-          _selectingGuestCount = false;
-        });
+      final printer = widget.printer;
+      if (printer != null) {
+        await printer(ticket);
+      } else {
+        await printKitchenTicket(ticket);
       }
-      widget.onPaymentClosed?.call();
-      await _load();
+    } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Pago cerrado para ${order['series']}-${order['number']}.',
-            ),
-          ),
+          SnackBar(content: Text('No se pudo imprimir la comanda: $error')),
         );
       }
+    }
+  }
+
+  Future<void> _printOrder(Map<String, dynamic> order) async {
+    final id = toIntOrNull(order['id']);
+    setState(() => _printingOrderId = id);
+    try {
+      var source = order;
+      var items = _rows(order['items']);
+      if (items.isEmpty && id != null) {
+        final response = await widget.api.get('/api/restaurant/orders/$id');
+        final detail = response['data'];
+        if (detail is Map) {
+          source = detail.cast<String, dynamic>();
+          items = _rows(source['items']);
+        }
+      }
+      if (items.isEmpty) {
+        throw const ApiException('El pedido no tiene productos para imprimir.');
+      }
+      final ticket = KitchenTicketData(
+        orderLabel: _orderLabelFromRow(source),
+        tableLabel: (source['table_label'] ?? '').toString(),
+        waiterName: (source['created_by_user_name'] ?? widget.waiterName)
+            .toString(),
+        issuedAt:
+            parseApiDateToLima(
+              (source['issue_at'] ?? source['created_at'])?.toString(),
+            ) ??
+            limaNow(),
+        guestCount: _quickSaleGuestCounts[id],
+        notes: source['notes']?.toString(),
+        companyName: _ctx.companyName,
+        items: [
+          for (final item in items)
+            KitchenTicketItem(
+              quantity: toNum(item['quantity'] ?? item['qty']).toDouble(),
+              description: (item['description'] ?? 'Producto').toString(),
+            ),
+        ],
+      );
+      await _runPrint(ticket);
     } on ApiException catch (error) {
       if (error.isUnauthorized) {
         widget.onUnauthorized();
@@ -1062,7 +1158,7 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
         setState(() => _error = error.message);
       }
     } finally {
-      if (mounted) setState(() => _checkoutOrderId = 0);
+      if (mounted) setState(() => _printingOrderId = null);
     }
   }
 
@@ -1459,28 +1555,6 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
               ],
             ),
             const SizedBox(height: 12),
-            if (_quickSale && _editingOrderId == null)
-              DropdownButtonFormField<String>(
-                initialValue: _selectedNewOrderKind,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                  labelText: 'Comprobante al cerrar',
-                  prefixIcon: Icon(Icons.receipt_long_outlined),
-                ),
-                items: const [
-                  DropdownMenuItem(
-                    value: 'SALES_ORDER',
-                    child: Text('Pedido de Venta'),
-                  ),
-                  DropdownMenuItem(value: 'RECEIPT', child: Text('Boleta')),
-                  DropdownMenuItem(value: 'INVOICE', child: Text('Factura')),
-                ],
-                onChanged: (value) => setState(
-                  () => _selectedNewOrderKind = value ?? 'SALES_ORDER',
-                ),
-              ),
-            if (_quickSale && _editingOrderId == null)
-              const SizedBox(height: 16),
             if (_quickSale) ...[
               const SizedBox(height: 12),
               _buildCustomerField(),
@@ -1539,8 +1613,6 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
       ),
     );
   }
-
-  String _selectedNewOrderKind = 'SALES_ORDER';
 
   Widget _buildCustomerField() {
     if (_quickSale) {
@@ -1626,19 +1698,9 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
             quickSale: _quickSale,
             currencySymbol: _currencySymbol,
             guestCount: _quickSaleGuestCounts[toIntOrNull(order['id'])],
-            paymentMethods: _paymentMethods,
-            paymentMethodId: _paymentMethodId,
-            onPaymentMethodChanged: (value) =>
-                setState(() => _paymentMethodId = value),
-            selectedDocumentKind:
-                _quickSaleKinds[toIntOrNull(order['id'])] ?? 'SALES_ORDER',
-            checkoutBusy: _checkoutOrderId == toIntOrNull(order['id']),
+            printingBusy: _printingOrderId == toIntOrNull(order['id']),
             editBusy: _loadingOrderId == toIntOrNull(order['id']),
-            onDocumentKindChanged: (kind) {
-              final id = toIntOrNull(order['id']);
-              if (id != null) setState(() => _quickSaleKinds[id] = kind);
-            },
-            onCheckout: () => _checkout(order),
+            onPrint: () => _printOrder(order),
             onEdit: () => _editQuickSaleOrder(order),
           ),
       ],
@@ -1764,7 +1826,8 @@ class _RestaurantOrdersPageState extends State<RestaurantOrdersPage> {
                     else
                       const _ModeBanner(
                         title: 'Pedidos por mesa',
-                        subtitle: 'Los pedidos se envían a cocina y se cobran al finalizar.',
+                        subtitle:
+                            'El mozo envía el pedido a cocina. El cobro y el comprobante se registran en caja.',
                         icon: Icons.restaurant,
                       ),
                     if (_error != null) ...[
@@ -1946,14 +2009,9 @@ class _OrderCard extends StatelessWidget {
     required this.quickSale,
     required this.currencySymbol,
     required this.guestCount,
-    required this.paymentMethods,
-    required this.paymentMethodId,
-    required this.onPaymentMethodChanged,
-    required this.selectedDocumentKind,
-    required this.checkoutBusy,
+    required this.printingBusy,
     required this.editBusy,
-    required this.onDocumentKindChanged,
-    required this.onCheckout,
+    required this.onPrint,
     required this.onEdit,
   });
 
@@ -1961,14 +2019,9 @@ class _OrderCard extends StatelessWidget {
   final bool quickSale;
   final String currencySymbol;
   final int? guestCount;
-  final List<Map<String, dynamic>> paymentMethods;
-  final int? paymentMethodId;
-  final ValueChanged<int?> onPaymentMethodChanged;
-  final String selectedDocumentKind;
-  final bool checkoutBusy;
+  final bool printingBusy;
   final bool editBusy;
-  final ValueChanged<String> onDocumentKindChanged;
-  final VoidCallback onCheckout;
+  final VoidCallback onPrint;
   final VoidCallback onEdit;
 
   @override
@@ -2064,66 +2117,23 @@ class _OrderCard extends StatelessWidget {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const SizedBox(height: 8),
-                  if (paymentMethods.isNotEmpty)
-                    DropdownButtonFormField<int>(
-                      isExpanded: true,
-                      initialValue: paymentMethodId,
-                      decoration: const InputDecoration(
-                        labelText: 'Medio de pago',
-                        prefixIcon: Icon(Icons.payments_outlined),
-                      ),
-                      items: [
-                        for (final method in paymentMethods)
-                          DropdownMenuItem(
-                            value: toIntOrNull(method['id']),
-                            child: Text((method['name'] ?? '').toString()),
-                          ),
-                      ],
-                      onChanged: checkoutBusy ? null : onPaymentMethodChanged,
-                    ),
-                  if (paymentMethods.isNotEmpty) const SizedBox(height: 8),
-                  DropdownButtonFormField<String>(
-                    initialValue: selectedDocumentKind,
-                    decoration: const InputDecoration(
-                      labelText: 'Comprobante',
-                      prefixIcon: Icon(Icons.receipt_long_outlined),
-                    ),
-                    items: const [
-                      DropdownMenuItem(
-                        value: 'SALES_ORDER',
-                        child: Text('Pedido de Venta'),
-                      ),
-                      DropdownMenuItem(value: 'RECEIPT', child: Text('Boleta')),
-                      DropdownMenuItem(
-                        value: 'INVOICE',
-                        child: Text('Factura'),
-                      ),
-                    ],
-                    onChanged: checkoutBusy
-                        ? null
-                        : (value) {
-                            if (value != null) onDocumentKindChanged(value);
-                          },
-                  ),
-                  const SizedBox(height: 8),
                   FilledButton.icon(
-                    onPressed: checkoutBusy ? null : onCheckout,
-                    icon: checkoutBusy
+                    onPressed: printingBusy ? null : onPrint,
+                    icon: printingBusy
                         ? const SizedBox(
                             width: 18,
                             height: 18,
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
-                        : const Icon(Icons.point_of_sale),
+                        : const Icon(Icons.print),
                     label: Text(
-                      checkoutBusy ? 'Procesando cobro...' : 'Cobrar pedido',
+                      printingBusy ? 'Imprimiendo comanda...' : 'Imprimir comanda',
                     ),
                   ),
                   if (canEdit) ...[
                     const SizedBox(height: 8),
                     OutlinedButton.icon(
-                      onPressed: editBusy || checkoutBusy ? null : onEdit,
+                      onPressed: editBusy || printingBusy ? null : onEdit,
                       icon: editBusy
                           ? const SizedBox(
                               width: 18,
@@ -3086,7 +3096,9 @@ class _RestaurantMenuProductDialogState
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    final existingImageUrl = (widget.product?['image_url'] ?? '').toString();
+    final existingImageUrl = productImageUrl(
+      (widget.product?['image_url'] ?? '').toString(),
+    );
     final editingExisting =
         widget.product != null || _existingProductId != null;
     return AlertDialog(

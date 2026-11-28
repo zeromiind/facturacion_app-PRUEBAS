@@ -1,0 +1,9 @@
+server:
+  host: "localhost"
+  port: 52671
+
+  proxy:
+    - target: "https://facturacionbackendapi-test.up.railway.app"
+      prefix: "/api/"
+    - target: "https://facturacionbackendapi-test.up.railway.app"
+      prefix: "/storage/"

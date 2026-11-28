@@ -127,7 +127,9 @@ class _HomeShellState extends State<HomeShell> {
               appContext: appContext,
               customers: _customers,
               onUnauthorized: widget.onLogout,
-              onPaymentClosed: () => _restaurantCashRefresh.value++,
+              onOrderChanged: () => _restaurantCashRefresh.value++,
+              refreshNotifier: _restaurantCashRefresh,
+              waiterName: '${widget.session.firstName} ${widget.session.lastName}'.trim(),
               showAppBar: false,
             );
           case 'cash':
@@ -136,6 +138,7 @@ class _HomeShellState extends State<HomeShell> {
               appContext: appContext,
               onUnauthorized: widget.onLogout,
               refreshNotifier: _restaurantCashRefresh,
+              onOrderChanged: () => _restaurantCashRefresh.value++,
               showAppBar: false,
             );
           case 'tables':

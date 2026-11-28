@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 
 import '../config/app_config.dart';
@@ -26,6 +27,16 @@ class ApiClient {
   ApiClient({required this.accessToken, http.Client? client})
     : _client = client ?? http.Client();
 
+  static String _buildUrl(String path) {
+    // `path` already starts with '/api/' (e.g. '/api/inventory/products').
+    // On web, use it as-is so the dev proxy forwards /api/* to the backend.
+    // On mobile/desktop, prepend the full base URL.
+    if (kIsWeb) {
+      return path;
+    }
+    return '${AppConfig.apiBaseUrl}$path';
+  }
+
   final String accessToken;
   final http.Client _client;
 
@@ -44,7 +55,7 @@ class ApiClient {
           entry.key: entry.value!,
     };
     final uri = Uri.parse(
-      '${AppConfig.apiBaseUrl}$path',
+      _buildUrl(path),
     ).replace(queryParameters: cleanQuery.isEmpty ? null : cleanQuery);
     final request = http.Request('GET', uri)
       ..headers.addAll({
@@ -89,9 +100,9 @@ class ApiClient {
     required String filename,
   }) async {
     final request =
-        http.MultipartRequest('POST', Uri.parse('${AppConfig.apiBaseUrl}$path'))
+        http.MultipartRequest('POST', Uri.parse(_buildUrl(path)))
           ..headers.addAll({
-            'Authorization': '******',
+            'Authorization': 'Bearer $accessToken',
             'Accept': 'application/json',
           })
           ..files.add(
@@ -142,7 +153,7 @@ class ApiClient {
           entry.key: entry.value!,
     };
     final uri = Uri.parse(
-      '${AppConfig.apiBaseUrl}$path',
+      _buildUrl(path),
     ).replace(queryParameters: cleanQuery.isEmpty ? null : cleanQuery);
     final request = http.Request(method, uri)
       ..headers.addAll({

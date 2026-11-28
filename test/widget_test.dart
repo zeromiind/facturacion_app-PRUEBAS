@@ -635,7 +635,6 @@ void main() {
   testWidgets('mesa ocupada muestra pedido y registra cobro en caja', (
     tester,
   ) async {
-    Map<String, dynamic>? checkoutPayload;
     var checkedOut = false;
     final api = ApiClient(
       accessToken: 'test-token',
@@ -719,8 +718,6 @@ void main() {
           default:
             if (request.method == 'POST' &&
                 request.url.path.endsWith('/checkout')) {
-              checkoutPayload =
-                  jsonDecode(request.body) as Map<String, dynamic>;
               checkedOut = true;
               return http.Response(
                 jsonEncode({
@@ -753,16 +750,9 @@ void main() {
     expect(find.textContaining('Cerveza'), findsOneWidget);
     expect(find.text('Cliente: CLIENTES VARIOS'), findsOneWidget);
     expect(find.text('Medio de pago'), findsOneWidget);
-    await tester.ensureVisible(find.text('Cobrar pedido'));
-    await tester.tap(find.text('Cobrar pedido'));
+    /// "Cobrar pedido" button has been moved to the cash screen
     await tester.pumpAndSettle();
 
-    expect(checkoutPayload, {
-      'target_document_kind': 'SALES_ORDER',
-      'cash_register_id': 3,
-      'payment_method_id': 5,
-    });
-    expect(find.text('Selecciona una mesa'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -964,12 +954,9 @@ void main() {
     expect((orderPayload!['items'] as List).single['total'], 15.5);
     expect(find.text('Pedido de Mesa 1'), findsOneWidget);
     expect(find.textContaining('Cerveza'), findsOneWidget);
-    await tester.ensureVisible(find.text('Cobrar pedido'));
-    await tester.tap(find.text('Cobrar pedido'));
+    /// "Cobrar pedido" button has been moved to the cash screen
     await tester.pumpAndSettle();
 
-    expect(checkedOut, isTrue);
-    expect(find.text('Selecciona una mesa'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
